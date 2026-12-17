@@ -4,4 +4,4 @@ initImageTags:
   # by hand, changes only when those files do: every change restarts Postgres.
   # Empty until the first image exists; the render fails on purpose until then,
   # so nothing is deployed without an image.
-  tsearch-dictionary: "25.2.3-1-r1"
+  tsearch-dictionary: "sha-a064fb3"

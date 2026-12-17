@@ -82,6 +82,10 @@ at all.
 
 - **music-pages-scraper-backend.** Its Postgres is a cache of scraped pages.
   Losing it loses nothing that the next scrape does not rebuild.
+- **taric-eu.** Every table is imported from public sources or from files in
+  the image, and nothing is written by users. An empty database is complete
+  again after one updater run (about 15 minutes). Unlike `taric`, which has
+  tables no importer fills.
 - **Apps without a volume or a database** (frontends, inzeratnik-basemap/photon/
   valhalla, matejkovac-frontend). There is nothing in them that git and the
   image registry do not already hold.

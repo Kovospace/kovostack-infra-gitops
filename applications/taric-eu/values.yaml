@@ -1,0 +1,423 @@
+---
+name: taric-eu
+image: taric-eu-frontend
+# imageTag lives in versions/taric-eu.yaml — written by CI, loaded after this
+# file. Setting it here too would create a second source of truth that always
+# loses.
+
+# tarics.eu — Rails 8.1 / Ruby 4.0 browser of the TARIC nomenclature in 24
+# languages (Kovospace/taric-eu-frontend), the EU edition of `taric`. Same
+# layout: the web Deployment from the chart's own values, the app's own
+# PostgreSQL 19 and the daily data updater from `extraObjects` at the end of
+# this file.
+
+# Nastavenie domény
+# Image default CMD: puma, one process with 5 threads, uid 1000.
+containerPort: 3000
+host: tarics.eu
+# www.tarics.eu on the same certificate; the app 301-redirects it to the apex
+# (CANONICAL_HOST below).
+wwwAlias: true
+
+# No persistence, so the chart uses RollingUpdate: on a rollout the new pod's
+# db-prepare migrates while the old pod still serves.
+replicas: 1
+
+# Schema step as an init container, not in the app container's entrypoint: the
+# entrypoint (docker/entrypoint.sh) waits for Postgres, creates/loads/migrates
+# the schema, then execs its arguments — here `true`, so the step ends there.
+# It rides the app's imageTag and inherits envFrom and `env:` below; its own
+# SKIP_DB_PREPARE: "" switches the prepare back on for this container only.
+#
+# Why: the chart renders no startupProbe, so the liveness probe would kill an
+# app container that is still waiting for Postgres or loading the schema after
+# ~75 s. Probes do not run during init containers.
+initContainers:
+  - name: db-prepare
+    image: taric-eu-frontend
+    # Full path: the image sets ENTRYPOINT to it and does not put it on PATH.
+    command: ["/app/docker/entrypoint.sh", "true"]
+    env:
+      SKIP_DB_PREPARE: ""
+    # Pod requests are max(init, app), so this reserves nothing extra.
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 768Mi
+
+# Two probes, two questions:
+#  - liveness /healthz: touches no database — a Postgres outage never restarts
+#    the web pod;
+#  - readiness /en: queries the database, so an outage just takes the pod out of
+#    the Service. Not `/`, which only answers 302.
+livenessPath: /healthz
+readinessPath: /en
+
+# Volumes
+# nie sú — assets are precompiled into the image, logs go to stdout.
+
+# Secrets come from Infisical /taric-eu through envFrom (taric-eu-secrets):
+#   POSTGRES_PASSWORD the app's DB password; the in-namespace Postgres reads it
+#                     ONLY when its volume is first initialised, so changing it
+#                     later also needs an ALTER ROLE in the database
+#   SECRET_KEY_BASE   signs the session cookies
+#   API_KEYS          optional, hexadecimal strings separated by commas; without
+#                     it the JSON API answers no one
+# No DATABASE_URL anywhere: it would override all of the variables below.
+env:
+  ### Database settings
+  # In-namespace PostgreSQL 19 (Service `postgres`, in extraObjects below — NOT
+  # the shared Postgres on the VM, hence no externalServices here). Read by the
+  # app, and by the StatefulSet and the CronJob below through `.Values.env`.
+  DB_HOST: postgres
+  DB_PORT: 5432
+  POSTGRES_DB: tariceu
+  POSTGRES_USER: tariceu
+  # The schema belongs to the db-prepare init container above.
+  SKIP_DB_PREPARE: "1"
+
+  ### Canonical host
+  # Canonical, hreflang and sitemap addresses; www.<CANONICAL_HOST> redirects to
+  # it, so it must equal `host`.
+  CANONICAL_HOST: tarics.eu
+
+  # COUNTRY_HEADER is not set on purpose: no CDN stands in front of this
+  # cluster, so a client could send the header itself.
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 320Mi
+  limits:
+    memory: 768Mi
+
+# No `backup:` on purpose. Every table is filled by `rake data:update` from
+# public sources or from files in the image; an empty database is complete
+# again after one updater run. See "Deliberately not backed up" in
+# infrastructure/backup/README.md.
+
+# --- extra objects: what the app chart has no value for -----------------------
+# Every item goes through `tpl`: user and database come from `env:` above, the
+# image and tag from `image` + versions/taric-eu.yaml, the Secret and pull
+# secret from the chart's helpers. Labels: taric-eu-postgres / taric-eu-updater,
+# never `taric-eu`, which would put these pods behind the web Service (the chart
+# refuses it).
+extraObjects:
+  # Kept when the Application is deleted (Delete=false). local-path-retain:
+  # deleting the claim leaves the files on disk, but a re-created claim binds a
+  # NEW, EMPTY volume — never rename this.
+  - apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata:
+      name: taric-eu-postgres-data
+      labels:
+        app.kubernetes.io/name: taric-eu-postgres
+      annotations:
+        argocd.argoproj.io/sync-options: Delete=false
+        # A file copy of a live PGDATA is not a backup.
+        k8up.io/backup: "false"
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: local-path-retain
+      resources:
+        requests:
+          # ~700 MB of data plus up to 1 GB of WAL, and an import rewrites whole
+          # languages (dead rows until vacuum). local-path cannot grow a claim.
+          storage: 5Gi
+
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: postgres
+      labels:
+        app.kubernetes.io/name: taric-eu-postgres
+    spec:
+      type: ClusterIP
+      selector:
+        app.kubernetes.io/name: taric-eu-postgres
+      ports:
+        - name: postgres
+          port: 5432
+          targetPort: postgres
+
+  # A StatefulSet of one: never two pods on the one data directory, not even
+  # during a rollout.
+  - apiVersion: apps/v1
+    kind: StatefulSet
+    metadata:
+      name: postgres
+      labels:
+        app.kubernetes.io/name: taric-eu-postgres
+    spec:
+      serviceName: postgres
+      replicas: 1
+      selector:
+        matchLabels:
+          app.kubernetes.io/name: taric-eu-postgres
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: taric-eu-postgres
+        spec:
+          terminationGracePeriodSeconds: 60
+          # The dictionaries come out of the app's image (init container below).
+          imagePullSecrets:
+            - name: '{{ include "app.pullSecretName" . }}'
+          # Hunspell dictionaries of seven languages for the description search
+          # (taric-eu-frontend db/tsearch_data/README.md). PostgreSQL reads them
+          # only from $SHAREDIR/tsearch_data and they are over a ConfigMap's
+          # 1 MiB, so an init container copies them from the app's own image
+          # into an emptyDir.
+          #
+          # Unlike `taric`, there is no separate dictionary image — but the tag
+          # is still its own (initImageTags.tsearch-dictionary in
+          # versions/taric-eu-init.yaml), NOT the app's imageTag: that one moves
+          # on every deploy and would restart the database each time. Raise it
+          # by hand when db/tsearch_data changes, and keep that tag in the
+          # registry. `required`: an empty tag fails the render, so ArgoCD
+          # changes nothing.
+          initContainers:
+            - name: tsearch-dictionary
+              image: '{{ include "app.imageRepository" . }}:{{ required "initImageTags.tsearch-dictionary is empty — pin it in versions/taric-eu-init.yaml" (index (.Values.initImageTags | default dict) "tsearch-dictionary") }}'
+              imagePullPolicy: IfNotPresent
+              # `command` replaces the image's entrypoint, which would wait for
+              # the very database this pod is about to start.
+              command:
+                - sh
+                - -c
+                - cp /app/db/tsearch_data/taric_*.dict /app/db/tsearch_data/taric_*.affix /dest/
+              # Pod requests are max(init, app), so this reserves nothing extra.
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  memory: 64Mi
+              volumeMounts:
+                - name: tsearch-data
+                  mountPath: /dest
+          containers:
+            - name: postgres
+              # Official Debian image. A new major needs a dump and restore (or
+              # an empty volume and one updater run) and new mount paths below.
+              image: docker.io/library/postgres:19.0
+              imagePullPolicy: IfNotPresent
+              ports:
+                - name: postgres
+                  containerPort: 5432
+              env:
+                # Bootstrap superuser and database, read ONLY when the volume is
+                # initialised. The same `env:` the app reads.
+                - name: POSTGRES_USER
+                  value: '{{ .Values.env.POSTGRES_USER }}'
+                - name: POSTGRES_DB
+                  value: '{{ .Values.env.POSTGRES_DB }}'
+                # Only this key from the synced Secret — not envFrom.
+                - name: POSTGRES_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: '{{ include "app.secretName" . }}'
+                      key: POSTGRES_PASSWORD
+                # No PGDATA: since 18 the image keeps it in
+                # /var/lib/postgresql/<major>/docker, inside the mount below.
+              readinessProbe:
+                exec:
+                  command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -h 127.0.0.1"]
+                initialDelaySeconds: 5
+                periodSeconds: 10
+              livenessProbe:
+                exec:
+                  command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -h 127.0.0.1"]
+                initialDelaySeconds: 60
+                periodSeconds: 30
+                failureThreshold: 5
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 256Mi
+                limits:
+                  memory: 768Mi
+              volumeMounts:
+                # /var/lib/postgresql, not .../data as with 17 and older.
+                - name: data
+                  mountPath: /var/lib/postgresql
+                # File by file (subPath): mounting the whole tsearch_data
+                # directory would hide the image's own files.
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_sk.dict
+                  subPath: taric_sk.dict
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_sk.affix
+                  subPath: taric_sk.affix
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_pl.dict
+                  subPath: taric_pl.dict
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_pl.affix
+                  subPath: taric_pl.affix
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_cs.dict
+                  subPath: taric_cs.dict
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_cs.affix
+                  subPath: taric_cs.affix
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_hu.dict
+                  subPath: taric_hu.dict
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_hu.affix
+                  subPath: taric_hu.affix
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_ro.dict
+                  subPath: taric_ro.dict
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_ro.affix
+                  subPath: taric_ro.affix
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_hr.dict
+                  subPath: taric_hr.dict
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_hr.affix
+                  subPath: taric_hr.affix
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_sl.dict
+                  subPath: taric_sl.dict
+                  readOnly: true
+                - name: tsearch-data
+                  mountPath: /usr/share/postgresql/19/tsearch_data/taric_sl.affix
+                  subPath: taric_sl.affix
+                  readOnly: true
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: taric-eu-postgres-data
+            # Filled by the tsearch-dictionary init container on every pod start.
+            - name: tsearch-data
+              emptyDir:
+                sizeLimit: 64Mi
+
+  # Download cache of `rake data:update` (~140 MB). Re-derivable: stock
+  # local-path, no backup, and no Delete=false.
+  - apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata:
+      name: taric-eu-sources
+      labels:
+        app.kubernetes.io/name: taric-eu-updater
+      annotations:
+        k8up.io/backup: "false"
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: local-path
+      resources:
+        requests:
+          storage: 1Gi
+
+  # Daily `rake data:update`, same image and tag as the web pod. The first run on
+  # an empty database imports everything; later runs only what changed. A source
+  # that fails keeps its old data, and the Job is then marked failed.
+  #
+  # A CronJob does not run when it is created, so a new (or emptied) database
+  # stays empty until the next 05:10 UTC unless it is started once by hand:
+  #   kubectl -n taric-eu create job --from=cronjob/updater updater-first
+  - apiVersion: batch/v1
+    kind: CronJob
+    metadata:
+      name: updater
+      labels:
+        app.kubernetes.io/name: taric-eu-updater
+    spec:
+      # UTC: 06:10 CET / 07:10 CEST — after taric's updater (04:30 UTC, ~15 min),
+      # so the two imports never compete for memory.
+      schedule: "10 5 * * *"
+      concurrencyPolicy: Forbid
+      startingDeadlineSeconds: 3600
+      successfulJobsHistoryLimit: 3
+      failedJobsHistoryLimit: 3
+      jobTemplate:
+        metadata:
+          labels:
+            app.kubernetes.io/name: taric-eu-updater
+        spec:
+          backoffLimit: 1
+          activeDeadlineSeconds: 7200
+          template:
+            metadata:
+              labels:
+                app.kubernetes.io/name: taric-eu-updater
+            spec:
+              restartPolicy: Never
+              imagePullSecrets:
+                - name: '{{ include "app.pullSecretName" . }}'
+              # The schema belongs to the web pod's db-prepare. Wait until this
+              # image has no pending migrations and the web Service answers (it
+              # has a ready pod only after db-prepare finished).
+              initContainers:
+                - name: wait-for-schema
+                  image: '{{ include "app.imageRepository" . }}:{{ required "imageTag is empty — load versions/taric-eu.yaml" .Values.imageTag }}'
+                  imagePullPolicy: IfNotPresent
+                  command:
+                    - sh
+                    - -c
+                    - |
+                      until bin/rails db:abort_if_pending_migrations >/dev/null 2>&1 &&
+                            ruby -rnet/http -e 'exit Net::HTTP.get_response(URI("http://taric-eu/healthz")).is_a?(Net::HTTPSuccess)' 2>/dev/null
+                      do
+                        echo "waiting for the schema"
+                        sleep 10
+                      done
+                  envFrom: &updaterEnvFrom
+                    - secretRef:
+                        name: '{{ include "app.secretName" . }}'
+                  env: &updaterEnv
+                    - name: DB_HOST
+                      value: '{{ .Values.env.DB_HOST }}'
+                    - name: DB_PORT
+                      value: '{{ .Values.env.DB_PORT }}'
+                    - name: POSTGRES_DB
+                      value: '{{ .Values.env.POSTGRES_DB }}'
+                    - name: POSTGRES_USER
+                      value: '{{ .Values.env.POSTGRES_USER }}'
+                    - name: SKIP_DB_PREPARE
+                      value: "1"
+                  resources:
+                    requests:
+                      cpu: 100m
+                      memory: 256Mi
+                    limits:
+                      memory: 640Mi
+              containers:
+                - name: updater
+                  image: '{{ include "app.imageRepository" . }}:{{ required "imageTag is empty — load versions/taric-eu.yaml" .Values.imageTag }}'
+                  imagePullPolicy: IfNotPresent
+                  args: ["bin/rails", "data:update"]
+                  envFrom: *updaterEnvFrom
+                  env: *updaterEnv
+                  # A full first import peaked at ~470 MiB (rehearsed locally).
+                  resources:
+                    requests:
+                      cpu: 100m
+                      memory: 512Mi
+                    limits:
+                      memory: 1Gi
+                  volumeMounts:
+                    - name: sources
+                      mountPath: /app/tmp/sources
+              volumes:
+                - name: sources
+                  persistentVolumeClaim:
+                    claimName: taric-eu-sources

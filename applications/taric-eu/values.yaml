@@ -162,32 +162,54 @@ extraObjects:
             app.kubernetes.io/name: taric-eu-postgres
         spec:
           terminationGracePeriodSeconds: 60
-          # The dictionaries come out of the app's image (init container below).
+          # The dictionary image is in our registry (init container below).
           imagePullSecrets:
             - name: '{{ include "app.pullSecretName" . }}'
           # Hunspell dictionaries of seven languages for the description search
           # (taric-eu-frontend db/tsearch_data/README.md). PostgreSQL reads them
           # only from $SHAREDIR/tsearch_data and they are over a ConfigMap's
-          # 1 MiB, so an init container copies them from the app's own image
-          # into an emptyDir.
+          # 1 MiB, so an init container copies them into an emptyDir out of a
+          # dedicated image: taric-eu-tsearch (taric-eu-frontend
+          # db/tsearch_data/Dockerfile) — busybox, uid 65534, the files at
+          # /tsearch_data, byte-identical to the app's db/tsearch_data.
           #
-          # Unlike `taric`, there is no separate dictionary image — but the tag
-          # is still its own (initImageTags.tsearch-dictionary in
+          # Its own tag (initImageTags.tsearch-dictionary in
           # versions/taric-eu-init.yaml), NOT the app's imageTag: that one moves
-          # on every deploy and would restart the database each time. Raise it
-          # by hand when db/tsearch_data changes, and keep that tag in the
-          # registry. `required`: an empty tag fails the render, so ArgoCD
-          # changes nothing.
+          # on every app deploy, and with it this pod template — every deploy
+          # would restart the database. The tag is the dictionary version
+          # (db/tsearch_data/IMAGE_VERSION) and changes only with the
+          # dictionaries. `required`: an empty tag fails the render (ArgoCD
+          # keeps what runs) rather than leaving Postgres in ImagePullBackOff.
+          #
+          # The command is spelled out although the image's default CMD does
+          # the same copy into /dest — what runs before the database is
+          # readable here. No entrypoint in the image, nothing waits for
+          # Postgres.
+          #
+          # Without the files nothing breaks: the search runs without lemmas
+          # and the import stores NULL lemmas.
           initContainers:
             - name: tsearch-dictionary
-              image: '{{ include "app.imageRepository" . }}:{{ required "initImageTags.tsearch-dictionary is empty — pin it in versions/taric-eu-init.yaml" (index (.Values.initImageTags | default dict) "tsearch-dictionary") }}'
+              # Bare name: the chart expands it to <registry.host>/apps/taric-eu-tsearch.
+              image: '{{ include "app.expandImage" (dict "image" "taric-eu-tsearch" "root" .) }}:{{ required "initImageTags.tsearch-dictionary is empty — pin it in versions/taric-eu-init.yaml" (index (.Values.initImageTags | default dict) "tsearch-dictionary") }}'
               imagePullPolicy: IfNotPresent
-              # `command` replaces the image's entrypoint, which would wait for
-              # the very database this pod is about to start.
               command:
-                - sh
-                - -c
-                - cp /app/db/tsearch_data/taric_*.dict /app/db/tsearch_data/taric_*.affix /dest/
+                - cp
+                - /tsearch_data/taric_sk.dict
+                - /tsearch_data/taric_sk.affix
+                - /tsearch_data/taric_pl.dict
+                - /tsearch_data/taric_pl.affix
+                - /tsearch_data/taric_cs.dict
+                - /tsearch_data/taric_cs.affix
+                - /tsearch_data/taric_hu.dict
+                - /tsearch_data/taric_hu.affix
+                - /tsearch_data/taric_ro.dict
+                - /tsearch_data/taric_ro.affix
+                - /tsearch_data/taric_hr.dict
+                - /tsearch_data/taric_hr.affix
+                - /tsearch_data/taric_sl.dict
+                - /tsearch_data/taric_sl.affix
+                - /dest/
               # Pod requests are max(init, app), so this reserves nothing extra.
               resources:
                 requests:

@@ -1,0 +1,7 @@
+initImageTags:
+  # A tag of registry.matejkovac.sk/apps/taric-eu-frontend — the app's own image,
+  # from which Postgres copies the search dictionaries (db/tsearch_data). Pinned
+  # by hand, changes only when those files do: every change restarts Postgres.
+  # Empty until the first image exists; the render fails on purpose until then,
+  # so nothing is deployed without an image.
+  tsearch-dictionary: ""
